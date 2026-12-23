@@ -67,37 +67,47 @@ resource "azurerm_key_vault_secret" "cle_api" {
   depends_on   = [azurerm_role_assignment.moi_coffre]
 }
 
-resource "azurerm_container_app_environment" "env" {
-  name                       = "cae-${var.prefixe}"
-  location                   = azurerm_resource_group.projet.location
-  resource_group_name        = azurerm_resource_group.projet.name
-  logs_destination           = "log-analytics"
-  log_analytics_workspace_id = azurerm_log_analytics_workspace.journaux.id
-
-  workload_profile {
-    name                  = "Consumption"
-    workload_profile_type = "Consumption"
-  }
-}
-
-# Azure crée l'environnement en mode express si la requête ne précise pas le mode,
-# et azurerm 5.16 n'a pas d'argument pour le préciser. Or le mode express refuse
-# les secrets qui pointent vers le Key Vault : on passe donc en mode standard.
-resource "azapi_resource_action" "env_standard" {
-  type        = "Microsoft.App/managedEnvironments@2026-07-01"
-  resource_id = azurerm_container_app_environment.env.id
-  method      = "PATCH"
+# Créé avec azapi : azurerm 5.16 ne permet pas de choisir le mode, et Azure crée
+# alors un environnement express, qui refuse les secrets pointant vers le Key Vault.
+resource "azapi_resource" "env" {
+  type      = "Microsoft.App/managedEnvironments@2026-07-01"
+  name      = "cae-${var.prefixe}"
+  location  = azurerm_resource_group.projet.location
+  parent_id = azurerm_resource_group.projet.id
 
   body = {
     properties = {
       environmentMode = "WorkloadProfiles"
+      workloadProfiles = [
+        {
+          name                = "Consumption"
+          workloadProfileType = "Consumption"
+        }
+      ]
+      appLogsConfiguration = {
+        destination = "log-analytics"
+        logAnalyticsConfiguration = {
+          customerId = azurerm_log_analytics_workspace.journaux.workspace_id
+        }
+      }
+    }
+  }
+
+  # Clé de Log Analytics : envoyée à Azure, mais masquée à l'affichage.
+  sensitive_body = {
+    properties = {
+      appLogsConfiguration = {
+        logAnalyticsConfiguration = {
+          sharedKey = azurerm_log_analytics_workspace.journaux.primary_shared_key
+        }
+      }
     }
   }
 }
 
 resource "azurerm_container_app" "api" {
   name                         = "ca-${var.prefixe}"
-  container_app_environment_id = azurerm_container_app_environment.env.id
+  container_app_environment_id = azapi_resource.env.id
   resource_group_name          = azurerm_resource_group.projet.name
   revision_mode                = "Single"
   workload_profile_name        = "Consumption"
@@ -152,7 +162,6 @@ resource "azurerm_container_app" "api" {
   }
 
   depends_on = [
-    azapi_resource_action.env_standard,
     azurerm_role_assignment.app_acr_pull,
     azurerm_role_assignment.app_coffre,
   ]
