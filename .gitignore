@@ -11,3 +11,9 @@ cpp/poids.txt
 cpp/test_vecteurs.txt
 sorties/*.log
 .pytest_cache/
+
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
