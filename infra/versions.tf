@@ -6,6 +6,10 @@ terraform {
       source  = "hashicorp/azurerm"
       version = "~> 5.16"
     }
+    azapi = {
+      source  = "Azure/azapi"
+      version = "~> 2.14"
+    }
     random = {
       source  = "hashicorp/random"
       version = "~> 3.9"
@@ -24,3 +28,5 @@ terraform {
 provider "azurerm" {
   features {}
 }
+
+provider "azapi" {}

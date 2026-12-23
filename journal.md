@@ -455,3 +455,47 @@ Je l'ai ensuite démontré (`09_extraction.py`). En jouant l'attaquant, avec seu
 - Installation réglée : toutes les dépendances du projet (torch 2.14.1, onnx, onnxruntime, flask, scikit-learn...) se sont installées sous Python 3.14, donc je garde cette version. La crainte de départ, que torch ou onnxruntime ne soient pas disponibles pour 3.14, ne s'est pas vérifiée.
 - Comprendre pourquoi l'entraînement sur CPU prend 240 s au lieu des 1 à 2 minutes annoncées, alors que la puce graphique le fait en 16 s.
 - Commencer la vidéo micrograd de Karpathy, maintenant que les vidéos 3Blue1Brown sont terminées.
+
+## Mercredi 23 décembre 2026 (déploiement sur Azure, jours 1 et 2)
+
+### Une région permise n'est pas forcément une région utilisable
+
+Le plan prévoyait `canadacentral`, avec `eastus` en secours. Avant de créer quoi que ce soit, j'ai regardé quelles régions mon abonnement étudiant autorise :
+
+```bash
+az policy assignment list --query "[].{nom:displayName, params:parameters}" -o json
+```
+
+La politique « Allowed resource deployment regions » n'en permet que cinq : `germanywestcentral`, `belgiumcentral`, `spaincentral`, `westus3` et `chilecentral`. Les deux régions du plan n'y sont pas. J'ai choisi l'Allemagne, et j'ai dû la quitter le soir même : elle accepte presque tout ce dont j'ai besoin, sauf le type d'environnement Container Apps qu'il me faut (voir plus bas).
+
+### L'état Terraform dans un stockage privé
+
+Terraform note ce qu'il a créé dans un fichier d'état, qui peut contenir des secrets en clair. Le mien est dans un conteneur Azure privé, et j'y accède avec mon identité et le rôle `Storage Blob Data Contributor`, sans clé de stockage. J'ai aussi ajouté `*.tfstate`, `*.tfvars` et `*.tfplan` au `.gitignore` avant d'écrire la première ligne de Terraform, puisque le dépôt est public.
+
+### Le mode express, choisi par Azure sans me le dire
+
+Mon premier `terraform apply` a créé 11 ressources sur 12 en 4 min 30, dont 2 min 50 pour le seul Key Vault. La dernière, l'application, a échoué :
+
+```
+ExpressKeyVaultSecretsNotSupported: KeyVaultUrl in secrets is not supported
+for container app 'ca-ndtfawaz' on express environments.
+```
+
+Quand la demande ne précise pas de mode, Azure crée maintenant l'environnement en mode express, une version simplifiée qui refuse les secrets pointant vers le Key Vault. Je n'avais demandé ce mode nulle part.
+
+Première tentative : déclarer un profil de calcul `Consumption`, en pensant que ça forcerait un environnement standard. J'ai recréé l'environnement et obtenu exactement la même erreur. Le mode dépend d'une propriété à part, `environmentMode`, et le fournisseur `azurerm` 5.16 n'a aucun argument pour la régler. Il faut passer par `azapi`, un autre fournisseur, qui parle directement à l'API d'Azure.
+
+Avant de toucher au code Terraform, j'ai essayé la conversion à la main avec `az rest`. Elle a échoué aussi, avec une autre erreur : `MaxNumberOfEnvironmentsInSubExceeded`. Mon abonnement ne peut pas créer d'environnement standard en Allemagne.
+
+J'ai alors testé les régions avec un script qui crée un environnement standard temporaire, s'arrête à la première région qui marche et supprime tout derrière lui. L'Allemagne a refusé, l'Espagne (`spaincentral`) a accepté.
+
+J'aurais gagné du temps en lisant la propriété `environmentMode` de l'environnement dès la première erreur, au lieu de corriger d'après une supposition. J'aurais aussi dû tester le service exact dans la région avant de la choisir : la politique dit où j'ai le droit de déployer, elle ne dit pas ce qui y est disponible pour moi.
+
+### Première destruction complète
+
+`terraform destroy` a supprimé les 11 ressources en 3 min 59 s, dont 2 min 29 s pour l'environnement Container Apps. L'état Terraform n'est pas touché, parce que son stockage est dans un groupe de ressources séparé. Je referai la mesure avec les ressources au complet.
+
+### À faire
+
+- Recréer l'infrastructure en Espagne et vérifier que la conversion en mode standard passe par Terraform.
+- Mesurer un `apply` complet, celui d'aujourd'hui s'étant arrêté avant la fin.

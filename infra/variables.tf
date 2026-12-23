@@ -1,7 +1,7 @@
 variable "region" {
   description = "Région Azure, parmi celles permises par l'abonnement étudiant"
   type        = string
-  default     = "germanywestcentral"
+  default     = "spaincentral"
 }
 
 variable "prefixe" {
