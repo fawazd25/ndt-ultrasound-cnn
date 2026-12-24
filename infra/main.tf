@@ -33,6 +33,9 @@ resource "azurerm_role_assignment" "app_acr_pull" {
   principal_id         = azurerm_user_assigned_identity.app.principal_id
 }
 
+# Risque accepté : le coffre est joignable depuis Internet, faute de réseau privé dans ce projet.
+# L'accès reste contrôlé par identité et par rôle (RBAC). En production : point de terminaison privé.
+#trivy:ignore:AZU-0013
 resource "azurerm_key_vault" "coffre" {
   name                       = "kv-${var.prefixe}"
   location                   = azurerm_resource_group.projet.location
@@ -47,6 +50,12 @@ resource "azurerm_role_assignment" "moi_coffre" {
   scope                = azurerm_key_vault.coffre.id
   role_definition_name = "Key Vault Secrets Officer"
   principal_id         = data.azurerm_client_config.moi.object_id
+
+  # "moi" change selon qui lance Terraform. Sans cette ligne, un plan lancé par
+  # GitHub Actions proposerait de me retirer ce rôle pour se l'attribuer.
+  lifecycle {
+    ignore_changes = [principal_id]
+  }
 }
 
 resource "azurerm_role_assignment" "app_coffre" {
@@ -131,7 +140,7 @@ resource "azurerm_container_app" "api" {
   ingress {
     external_enabled           = true
     allow_insecure_connections = false
-    target_port                = 8000
+    target_port                = 80 # image de démonstration ; la chaîne passe au 8000
 
     traffic_weight {
       latest_revision = true
@@ -156,9 +165,13 @@ resource "azurerm_container_app" "api" {
     }
   }
 
-  # L'image est gérée par GitHub Actions, pas par Terraform.
+  # L'image et son port appartiennent à la version de l'application :
+  # c'est GitHub Actions qui les change, pas Terraform.
   lifecycle {
-    ignore_changes = [template[0].container[0].image]
+    ignore_changes = [
+      template[0].container[0].image,
+      ingress[0].target_port,
+    ]
   }
 
   depends_on = [
