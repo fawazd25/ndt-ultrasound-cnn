@@ -1,0 +1,162 @@
+name: Tests, scans et déploiement
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# Par défaut, la chaîne peut seulement lire le code.
+permissions:
+  contents: read
+
+env:
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+
+jobs:
+  verifier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # Chaque action est fixée par l'empreinte de son code, pas par son étiquette de version :
+      # une étiquette peut être déplacée vers du code malveillant (cas de Trivy en mars 2026).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Tests
+        run: |
+          pip install --quiet -r requirements-api.txt pytest
+          pytest -v
+
+      - name: Installer Trivy en vérifiant son empreinte
+        run: |
+          curl -sSfL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum -c
+          sudo tar -xzf /tmp/trivy.tgz -C /usr/local/bin trivy
+
+      - name: Scan du code Terraform
+        run: trivy config --severity HIGH,CRITICAL --exit-code 1 infra/
+
+      - name: Construire l'image
+        run: docker build -t ndt-api:scan .
+
+      - name: Scan de l'image
+        run: trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 ndt-api:scan
+
+      # Le déploiement reprend cette image, celle qui vient d'être scannée, sans la reconstruire.
+      - name: Garder l'image scannée
+        if: github.event_name == 'push'
+        run: docker save ndt-api:scan | gzip > /tmp/image.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: image
+          path: /tmp/image.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  deployer:
+    needs: verifier
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Un seul déploiement à la fois.
+    concurrency: deploiement-azure
+    permissions:
+      contents: read
+      id-token: write # demander un jeton OIDC à GitHub
+    env:
+      REGISTRE: ndtfawazacr
+      GROUPE: rg-ndtfawaz
+      APPLICATION: ca-ndtfawaz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Trois identifiants, pas des mots de passe : sans la relation de confiance, ils n'ouvrent
+      # rien. Ils sont rangés dans les secrets pour être masqués, car ces journaux sont publics.
+      - name: Connexion à Azure par OIDC
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Plan Terraform (l'infrastructure a-t-elle dérivé du code ?)
+        working-directory: infra
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          terraform init -input=false -no-color
+          code=0
+          terraform plan -input=false -no-color -lock-timeout=2m -detailed-exitcode || code=$?
+          if [ "$code" -eq 2 ]; then
+            echo "::warning::L'infrastructure réelle diffère du code : lancer terraform apply à la main."
+          elif [ "$code" -ne 0 ]; then
+            exit "$code"
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: /tmp
+
+      - name: Publier l'image
+        run: |
+          image="${REGISTRE}.azurecr.io/ndt-api:${GITHUB_SHA}"
+          docker load -i /tmp/image.tar.gz
+          docker tag ndt-api:scan "$image"
+          az acr login -n "$REGISTRE"
+          docker push "$image"
+
+      # Utile seulement après une recréation complète : Terraform démarre sur l'image
+      # de démonstration, qui écoute sur le port 80.
+      - name: Régler le port de l'application
+        run: |
+          port=$(az containerapp show -n "$APPLICATION" -g "$GROUPE" --query properties.configuration.ingress.targetPort -o tsv)
+          if [ "$port" != "8000" ]; then
+            id=$(az containerapp show -n "$APPLICATION" -g "$GROUPE" --query id -o tsv)
+            az rest --method patch --url "https://management.azure.com${id}?api-version=2026-07-01" \
+              --body '{"properties":{"configuration":{"ingress":{"targetPort":8000}}}}' --output none
+          fi
+
+      - name: Déployer la nouvelle version
+        run: |
+          az containerapp update -n "$APPLICATION" -g "$GROUPE" \
+            --image "${REGISTRE}.azurecr.io/ndt-api:${GITHUB_SHA}" --output none
+
+      # Si la nouvelle version ne démarre pas, Azure garde l'ancienne en ligne : tester /sante
+      # ne suffit pas, il faut d'abord vérifier que c'est bien la nouvelle qui est prête.
+      - name: Vérifier la version en ligne
+        run: |
+          for _ in $(seq 1 30); do
+            read -r derniere prete < <(az containerapp show -n "$APPLICATION" -g "$GROUPE" \
+              --query "[properties.latestRevisionName, properties.latestReadyRevisionName]" -o tsv | paste -sd' ')
+            [ -n "$derniere" ] && [ "$derniere" = "$prete" ] && break
+            sleep 10
+          done
+          if [ -z "$derniere" ] || [ "$derniere" != "$prete" ]; then
+            echo "::error::La nouvelle version n'est pas prête."
+            exit 1
+          fi
+          url="https://$(az containerapp show -n "$APPLICATION" -g "$GROUPE" --query properties.configuration.ingress.fqdn -o tsv)"
+          curl -sSf --retry 5 --retry-delay 5 --retry-all-errors --max-time 60 "$url/sante"
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST "$url/diagnostic")
+          echo "Sans clé : $code"
+          [ "$code" = "401" ]

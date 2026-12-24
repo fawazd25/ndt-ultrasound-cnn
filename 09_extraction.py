@@ -12,6 +12,7 @@ Aucun vrai serveur n'est lancé : les requêtes passent par le client de test de
 Le modèle de référence (sorties/cnn_meilleur.pt) n'est ni modifié ni lu directement.
 """
 import importlib.util
+import os
 import time
 import numpy as np
 import torch
@@ -27,7 +28,10 @@ device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 spec = importlib.util.spec_from_file_location("api_flask", "08_api_flask.py")
 api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
+api.journal.disabled = True        # près de 12 000 requêtes : on ne remplit pas le terminal
+os.environ["API_KEY"] = "cle-de-test"   # l'attaquant est ici un client qui possède une clé valide
 client = api.app.test_client()
+client.environ_base["HTTP_X_API_KEY"] = "cle-de-test"
 compteur = {"requetes": 0}
 
 
@@ -108,5 +112,4 @@ for eps in [0.02, 0.05]:
     p_bru, _ = interroger(X_te[cibles] + eps * ref * hasard)
     print(f"{eps:>6}{(p_adv < SEUIL).mean():>38.1%}{(p_bru < SEUIL).mean():>20.1%}")
 
-print(f"\nRequêtes envoyées à l'API : {compteur['requetes']} en {time.time() - t0:.0f} s, "
-      f"toutes inscrites dans sorties/requetes.log")
+print(f"\nRequêtes envoyées à l'API : {compteur['requetes']} en {time.time() - t0:.0f} s")

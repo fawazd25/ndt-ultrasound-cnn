@@ -455,3 +455,105 @@ Je l'ai ensuite démontré (`09_extraction.py`). En jouant l'attaquant, avec seu
 - Installation réglée : toutes les dépendances du projet (torch 2.14.1, onnx, onnxruntime, flask, scikit-learn...) se sont installées sous Python 3.14, donc je garde cette version. La crainte de départ, que torch ou onnxruntime ne soient pas disponibles pour 3.14, ne s'est pas vérifiée.
 - Comprendre pourquoi l'entraînement sur CPU prend 240 s au lieu des 1 à 2 minutes annoncées, alors que la puce graphique le fait en 16 s.
 - Commencer la vidéo micrograd de Karpathy, maintenant que les vidéos 3Blue1Brown sont terminées.
+
+## Mercredi 23 décembre 2026 (déploiement sur Azure, jours 1 et 2)
+
+### Une région permise n'est pas forcément une région utilisable
+
+Le plan prévoyait `canadacentral`, avec `eastus` en secours. Avant de créer quoi que ce soit, j'ai regardé quelles régions mon abonnement étudiant autorise :
+
+```bash
+az policy assignment list --query "[].{nom:displayName, params:parameters}" -o json
+```
+
+La politique « Allowed resource deployment regions » n'en permet que cinq : `germanywestcentral`, `belgiumcentral`, `spaincentral`, `westus3` et `chilecentral`. Les deux régions du plan n'y sont pas. J'ai choisi l'Allemagne, et j'ai dû la quitter le soir même : elle accepte presque tout ce dont j'ai besoin, sauf le type d'environnement Container Apps qu'il me faut (voir plus bas).
+
+### L'état Terraform dans un stockage privé
+
+Terraform note ce qu'il a créé dans un fichier d'état, qui peut contenir des secrets en clair. Le mien est dans un conteneur Azure privé, et j'y accède avec mon identité et le rôle `Storage Blob Data Contributor`, sans clé de stockage. J'ai aussi ajouté `*.tfstate`, `*.tfvars` et `*.tfplan` au `.gitignore` avant d'écrire la première ligne de Terraform, puisque le dépôt est public.
+
+### Le mode express, choisi par Azure sans me le dire
+
+Mon premier `terraform apply` a créé 11 ressources sur 12 en 4 min 30, dont 2 min 50 pour le seul Key Vault. La dernière, l'application, a échoué :
+
+```
+ExpressKeyVaultSecretsNotSupported: KeyVaultUrl in secrets is not supported
+for container app 'ca-ndtfawaz' on express environments.
+```
+
+Quand la demande ne précise pas de mode, Azure crée maintenant l'environnement en mode express, une version simplifiée qui refuse les secrets pointant vers le Key Vault. Je n'avais demandé ce mode nulle part.
+
+Première tentative : déclarer un profil de calcul `Consumption`, en pensant que ça forcerait un environnement standard. J'ai recréé l'environnement et obtenu exactement la même erreur. Le mode dépend d'une propriété à part, `environmentMode`, et le fournisseur `azurerm` 5.16 n'a aucun argument pour la régler. Il faut passer par `azapi`, un autre fournisseur, qui parle directement à l'API d'Azure.
+
+Avant de toucher au code Terraform, j'ai essayé la conversion à la main avec `az rest`. Elle a échoué aussi, avec une autre erreur : `MaxNumberOfEnvironmentsInSubExceeded`. Mon abonnement ne peut pas créer d'environnement standard en Allemagne.
+
+J'ai alors testé les régions avec un script qui crée un environnement standard temporaire, s'arrête à la première région qui marche et supprime tout derrière lui. L'Allemagne a refusé, l'Espagne (`spaincentral`) a accepté.
+
+J'aurais gagné du temps en lisant la propriété `environmentMode` de l'environnement dès la première erreur, au lieu de corriger d'après une supposition. J'aurais aussi dû tester le service exact dans la région avant de la choisir : la politique dit où j'ai le droit de déployer, elle ne dit pas ce qui y est disponible pour moi.
+
+### Première destruction complète
+
+`terraform destroy` a supprimé les 11 ressources en 3 min 59 s, dont 2 min 29 s pour l'environnement Container Apps. L'état Terraform n'est pas touché, parce que son stockage est dans un groupe de ressources séparé. Je referai la mesure avec les ressources au complet.
+
+### Un rôle disparu, et un message d'erreur qui ne le disait pas
+
+En Espagne, la conversion en mode standard est passée par Terraform, mais elle a pris 16 minutes. Ensuite l'application n'a pas démarré : `Operation expired` au bout de 20 minutes, sans autre explication. Les journaux système de l'application, eux, donnaient la vraie erreur :
+
+```bash
+az containerapp logs show -g rg-ndtfawaz -n ca-ndtfawaz --type system --tail 50
+```
+
+Le registre répondait 401 à l'identité de l'application. J'ai listé les rôles posés sur le registre, et la liste était vide : `AcrPull` avait disparu, alors que Terraform avait annoncé sa création. Une fois le rôle recréé, l'application est partie en 21 secondes.
+
+Je n'ai pas prouvé pourquoi il avait disparu. Ma piste est que je venais de supprimer puis de recréer le registre sous le même nom. Au cycle suivant, j'ai surveillé le rôle toutes les 30 secondes : il a tenu, et il était encore là le lendemain matin.
+
+### Créer directement au lieu de créer puis convertir
+
+J'ai remplacé la création en deux temps par une ressource `azapi_resource`, qui demande le mode standard dès le départ.
+
+| Étape | Express puis conversion | Standard direct |
+|---|---|---|
+| Environnement prêt | 16 min 32 s | 1 min 43 s |
+| `terraform apply` complet | échec après 38 min 28 s | 4 min 58 s |
+
+La destruction, elle, est lente : 21 min 56 s, dont 20 min 11 s pour l'environnement standard. Un `terraform plan` après l'`apply` ne trouve aucune différence entre mon code et ce qui tourne.
+
+## Jeudi 24 décembre 2026 (déploiement sur Azure, jour 3)
+
+### Une clé d'API, et refuser par défaut
+
+Chaque requête doit maintenant porter la clé dans l'en-tête `X-API-Key`. Je la compare avec `hmac.compare_digest`, qui met le même temps que la clé soit presque bonne ou complètement fausse : sinon, on pourrait la deviner caractère par caractère en chronométrant les réponses. Seule la route `/sante` reste ouverte.
+
+Si le serveur démarre sans clé configurée, il refuse tout. Une erreur de configuration doit fermer l'API, pas l'ouvrir.
+
+### Le modèle INT8 n'est pas gratuit
+
+L'API chargeait encore la version float32. Avant de passer à l'INT8, j'ai comparé les deux sur les 2 000 signaux de test, au seuil de 0,15 :
+
+| Modèle | Défauts ratés | Fausses alarmes |
+|---|---|---|
+| float32 | 30 | 38,2 % |
+| INT8 | 27 | 41,3 % |
+
+J'avais retenu que la quantification ne coûtait rien en rappel. C'est vrai, mais elle ajoute 3 points de fausses alarmes : à seuil égal, le modèle s'est un peu décalé vers « défaut ».
+
+### Un conteneur sans root montre des erreurs qu'on ne voit pas en root
+
+L'API passait tous ses tests, mais son conteneur s'arrêtait au démarrage : `system error number 13`, permission refusée sur le modèle. J'avais copié les fichiers en lecture seule avec `--chmod=444`, et Docker avait appliqué ces droits au dossier créé au passage. Un dossier sans droit d'exécution ne peut pas être traversé. Il suffisait de créer le dossier avant la copie.
+
+### Un avertissement anodin, et des données envoyées à Microsoft
+
+La même sortie contenait une ligne sur un « telemetry device ID ». La documentation livrée avec `onnxruntime` 1.32 dit que la bibliothèque envoie par défaut des données d'utilisation à Microsoft. Je l'ai coupée dans l'image avec `ORT_DISABLE_TELEMETRY=1`.
+
+### Trivy : chercher d'où vient une faille avant de la corriger
+
+Le premier scan a trouvé 5 failles élevées dans `msgpack`, `setuptools` et `urllib3`. Aucun des trois n'est dans mes dépendances : ce sont des copies que `pip` embarque pour lui-même. L'API n'a plus besoin de `pip` une fois l'image construite, donc je l'ai retiré. Le scan suivant donne 0 faille élevée ou critique corrigeable.
+
+### L'API répond depuis Azure
+
+J'ai changé le port dans Terraform avant de changer l'image, pour qu'Azure cherche déjà l'API au bon endroit à son démarrage. En ligne : 200 sur `/sante`, 401 sans clé, et une prédiction avec la clé lue dans le Key Vault. Pour le même signal, la probabilité est de 0,1369 sur mon Mac et dans Azure.
+
+### À faire
+
+- Vérifier qu'une recréation complète marche encore : au premier `apply`, l'image de démonstration écoute sur le port 80 alors que Terraform attend maintenant le port 8000.
+- Automatiser les tests, le scan et le déploiement avec GitHub Actions.
