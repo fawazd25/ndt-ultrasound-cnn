@@ -1,9 +1,10 @@
 """
 Petite API : on envoie un signal brut, elle répond défaut / saine.
-Lancer :   python 08_api_flask.py
+Lancer :   API_KEY=ma-cle python 08_api_flask.py
 Tester :   python 08_api_flask.py --test
+Chaque requête (sauf GET /sante) doit porter la clé dans l'en-tête X-API-Key.
 """
-import hashlib, json, logging, sys
+import hashlib, hmac, json, logging, os, sys
 import numpy as np
 import onnxruntime as ort
 from flask import Flask, jsonify, request
@@ -13,22 +14,42 @@ app = Flask(__name__)
 # Taille maximale d'une requête (exercice 2) : un signal de 512 nombres en JSON pèse
 # environ 10 Ko. Au-delà de 64 Ko, Flask refuse la requête AVANT de la lire en entier.
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
-session = ort.InferenceSession("sorties/cnn.onnx", providers=["CPUExecutionProvider"])
+MODELE = "sorties/cnn_int8.onnx"       # version quantifiée : 56 Ko au lieu de 162
+_options = ort.SessionOptions()
+_options.intra_op_num_threads = 1      # le conteneur n'a qu'un quart de processeur
+session = ort.InferenceSession(MODELE, _options, providers=["CPUExecutionProvider"])
 SEUIL = json.load(open("sorties/seuil.json"))["seuil"]
 
 # Journal des requêtes (exercice 3) : heure, décision, probabilité. Jamais le signal complet,
 # seulement une empreinte (hash) qui permet de retrouver un signal sans le stocker.
+# Il part sur la sortie standard : c'est là que la plateforme (Docker, Azure) récupère les journaux.
 journal = logging.getLogger("diagnostics")
 journal.setLevel(logging.INFO)
-_fichier = logging.FileHandler("sorties/requetes.log", encoding="utf-8")
-_fichier.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z"))
-journal.addHandler(_fichier)
+_sortie = logging.StreamHandler(sys.stdout)
+_sortie.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z"))
+journal.addHandler(_sortie)
 journal.propagate = False
 
 
 def empreinte(signal):
     """16 premiers caractères du SHA-256 du signal : identifie le signal sans le révéler."""
     return hashlib.sha256(json.dumps(signal).encode()).hexdigest()[:16]
+
+
+@app.before_request
+def verifier_cle():
+    """Refuse toute requête sans la bonne clé. /sante reste ouverte pour les contrôles de santé."""
+    if request.endpoint == "sante":
+        return None
+    attendue = os.environ.get("API_KEY", "")
+    recue = request.headers.get("X-API-Key", "")
+    # compare_digest prend le même temps que la clé soit presque bonne ou pas du tout :
+    # on ne peut pas la deviner caractère par caractère en chronométrant les réponses.
+    # Si API_KEY n'est pas configurée, on refuse tout plutôt que d'ouvrir l'API.
+    if not attendue or not hmac.compare_digest(recue.encode(), attendue.encode()):
+        journal.info("rejet=cle")
+        return jsonify(erreur="clé d'API absente ou invalide"), 401
+    return None
 
 
 @app.post("/diagnostic")
@@ -74,13 +95,17 @@ def sante():
             raise ValueError("sortie du modèle non finie")
     except Exception as e:
         return jsonify(statut="erreur", detail=str(e)), 503
-    return jsonify(statut="ok", modele="sorties/cnn.onnx",
+    return jsonify(statut="ok", modele=MODELE,
                    entree=[str(d) for d in entree.shape], seuil=SEUIL)
 
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
+        os.environ["API_KEY"] = "cle-de-test"
         client = app.test_client()
+        r = client.post("/diagnostic", json={"signal": [1, 2, 3]})
+        print("sans clé        ->", r.status_code, r.get_json())
+        client.environ_base["HTTP_X_API_KEY"] = "cle-de-test"     # ajoutée à toutes les suivantes
         X, y = generer(6, seed=102)
         for xi, yi in zip(X, y):
             r = client.post("/diagnostic", json={"signal": xi.tolist()})
@@ -94,8 +119,5 @@ if __name__ == "__main__":
         print(f"énorme JSON ({len(enorme) / 1e6:.0f} Mo) ->", r.status_code, r.get_json())
         r = client.get("/sante")
         print("santé           ->", r.status_code, r.get_json())
-        print("\nDernières lignes de sorties/requetes.log :")
-        with open("sorties/requetes.log", encoding="utf-8") as f:
-            print("".join(f.readlines()[-11:]), end="")
     else:
         app.run(host="127.0.0.1", port=5000)

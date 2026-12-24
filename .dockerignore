@@ -1,0 +1,7 @@
+# Tout est exclu, sauf ce dont l'API a besoin : rien d'autre ne peut entrer dans l'image.
+*
+!requirements-api.txt
+!08_api_flask.py
+!simulateur.py
+!sorties/cnn_int8.onnx
+!sorties/seuil.json

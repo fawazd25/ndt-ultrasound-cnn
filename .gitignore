@@ -2,6 +2,7 @@
 __pycache__/
 sorties/*.pt
 sorties/*.onnx
+!sorties/cnn_int8.onnx
 .idea/
 .DS_Store
 guide_projet_cnn_ndt.md
