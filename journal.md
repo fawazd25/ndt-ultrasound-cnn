@@ -495,7 +495,65 @@ J'aurais gagné du temps en lisant la propriété `environmentMode` de l'environ
 
 `terraform destroy` a supprimé les 11 ressources en 3 min 59 s, dont 2 min 29 s pour l'environnement Container Apps. L'état Terraform n'est pas touché, parce que son stockage est dans un groupe de ressources séparé. Je referai la mesure avec les ressources au complet.
 
+### Un rôle disparu, et un message d'erreur qui ne le disait pas
+
+En Espagne, la conversion en mode standard est passée par Terraform, mais elle a pris 16 minutes. Ensuite l'application n'a pas démarré : `Operation expired` au bout de 20 minutes, sans autre explication. Les journaux système de l'application, eux, donnaient la vraie erreur :
+
+```bash
+az containerapp logs show -g rg-ndtfawaz -n ca-ndtfawaz --type system --tail 50
+```
+
+Le registre répondait 401 à l'identité de l'application. J'ai listé les rôles posés sur le registre, et la liste était vide : `AcrPull` avait disparu, alors que Terraform avait annoncé sa création. Une fois le rôle recréé, l'application est partie en 21 secondes.
+
+Je n'ai pas prouvé pourquoi il avait disparu. Ma piste est que je venais de supprimer puis de recréer le registre sous le même nom. Au cycle suivant, j'ai surveillé le rôle toutes les 30 secondes : il a tenu, et il était encore là le lendemain matin.
+
+### Créer directement au lieu de créer puis convertir
+
+J'ai remplacé la création en deux temps par une ressource `azapi_resource`, qui demande le mode standard dès le départ.
+
+| Étape | Express puis conversion | Standard direct |
+|---|---|---|
+| Environnement prêt | 16 min 32 s | 1 min 43 s |
+| `terraform apply` complet | échec après 38 min 28 s | 4 min 58 s |
+
+La destruction, elle, est lente : 21 min 56 s, dont 20 min 11 s pour l'environnement standard. Un `terraform plan` après l'`apply` ne trouve aucune différence entre mon code et ce qui tourne.
+
+## Jeudi 24 décembre 2026 (déploiement sur Azure, jour 3)
+
+### Une clé d'API, et refuser par défaut
+
+Chaque requête doit maintenant porter la clé dans l'en-tête `X-API-Key`. Je la compare avec `hmac.compare_digest`, qui met le même temps que la clé soit presque bonne ou complètement fausse : sinon, on pourrait la deviner caractère par caractère en chronométrant les réponses. Seule la route `/sante` reste ouverte.
+
+Si le serveur démarre sans clé configurée, il refuse tout. Une erreur de configuration doit fermer l'API, pas l'ouvrir.
+
+### Le modèle INT8 n'est pas gratuit
+
+L'API chargeait encore la version float32. Avant de passer à l'INT8, j'ai comparé les deux sur les 2 000 signaux de test, au seuil de 0,15 :
+
+| Modèle | Défauts ratés | Fausses alarmes |
+|---|---|---|
+| float32 | 30 | 38,2 % |
+| INT8 | 27 | 41,3 % |
+
+J'avais retenu que la quantification ne coûtait rien en rappel. C'est vrai, mais elle ajoute 3 points de fausses alarmes : à seuil égal, le modèle s'est un peu décalé vers « défaut ».
+
+### Un conteneur sans root montre des erreurs qu'on ne voit pas en root
+
+L'API passait tous ses tests, mais son conteneur s'arrêtait au démarrage : `system error number 13`, permission refusée sur le modèle. J'avais copié les fichiers en lecture seule avec `--chmod=444`, et Docker avait appliqué ces droits au dossier créé au passage. Un dossier sans droit d'exécution ne peut pas être traversé. Il suffisait de créer le dossier avant la copie.
+
+### Un avertissement anodin, et des données envoyées à Microsoft
+
+La même sortie contenait une ligne sur un « telemetry device ID ». La documentation livrée avec `onnxruntime` 1.32 dit que la bibliothèque envoie par défaut des données d'utilisation à Microsoft. Je l'ai coupée dans l'image avec `ORT_DISABLE_TELEMETRY=1`.
+
+### Trivy : chercher d'où vient une faille avant de la corriger
+
+Le premier scan a trouvé 5 failles élevées dans `msgpack`, `setuptools` et `urllib3`. Aucun des trois n'est dans mes dépendances : ce sont des copies que `pip` embarque pour lui-même. L'API n'a plus besoin de `pip` une fois l'image construite, donc je l'ai retiré. Le scan suivant donne 0 faille élevée ou critique corrigeable.
+
+### L'API répond depuis Azure
+
+J'ai changé le port dans Terraform avant de changer l'image, pour qu'Azure cherche déjà l'API au bon endroit à son démarrage. En ligne : 200 sur `/sante`, 401 sans clé, et une prédiction avec la clé lue dans le Key Vault. Pour le même signal, la probabilité est de 0,1369 sur mon Mac et dans Azure.
+
 ### À faire
 
-- Recréer l'infrastructure en Espagne et vérifier que la conversion en mode standard passe par Terraform.
-- Mesurer un `apply` complet, celui d'aujourd'hui s'étant arrêté avant la fin.
+- Vérifier qu'une recréation complète marche encore : au premier `apply`, l'image de démonstration écoute sur le port 80 alors que Terraform attend maintenant le port 8000.
+- Automatiser les tests, le scan et le déploiement avec GitHub Actions.
