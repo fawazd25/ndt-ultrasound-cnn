@@ -553,7 +553,40 @@ Le premier scan a trouvé 5 failles élevées dans `msgpack`, `setuptools` et `u
 
 J'ai changé le port dans Terraform avant de changer l'image, pour qu'Azure cherche déjà l'API au bon endroit à son démarrage. En ligne : 200 sur `/sante`, 401 sans clé, et une prédiction avec la clé lue dans le Key Vault. Pour le même signal, la probabilité est de 0,1369 sur mon Mac et dans Azure.
 
+## Jeudi 24 décembre 2026 (déploiement sur Azure, jour 4)
+
+### Se connecter à Azure sans mot de passe
+
+GitHub Actions doit entrer dans Azure pour déployer. Au lieu de stocker un mot de passe dans GitHub, j'ai créé une relation de confiance (OIDC) : Azure accepte un jeton temporaire seulement s'il vient de mon dépôt et de la branche `main`. Le jeton expire vite, donc il n'y a rien de durable à voler.
+
+Le sujet qu'on trouve dans la plupart des guides aurait été refusé. Les dépôts créés après le 15 juillet 2026 ont un nouveau format, avec les identifiants numériques du compte et du dépôt :
+
+```
+repo:fawazd25@118377722/ndt-ultrasound-cnn@1436119483:ref:refs/heads/main
+```
+
+Ces nombres empêchent quelqu'un de reprendre un jour le nom de mon compte ou de mon dépôt pour se faire passer pour moi.
+
+### Donner à GitHub le moins de droits possible
+
+L'identité de GitHub a cinq rôles : lire l'infrastructure, lire et verrouiller l'état Terraform, lire la clé d'API, envoyer des images, et modifier l'application. À part la lecture, qui couvre l'abonnement, chacun est limité à une seule ressource. Elle ne peut pas créer de rôles, donc je lance `terraform apply` moi-même et la chaîne se contente de `terraform plan`.
+
+Il reste un point faible : l'état Terraform contient la clé d'API en clair, et la chaîne doit pouvoir le lire.
+
+### Un outil de sécurité peut devenir la faille
+
+En mars 2026, l'action GitHub de Trivy a été piratée : presque toutes ses étiquettes de version ont été déplacées vers un code qui volait des secrets. J'ai donc fixé chaque action par l'empreinte de son commit, qui ne peut pas être déplacée. Pour Trivy, je télécharge le programme et je vérifie son empreinte SHA-256 avant de l'exécuter.
+
+### Vérifier que la chaîne bloque
+
+Le premier déploiement automatique a pris 3 min 5 s, et l'image en ligne porte l'empreinte du commit qui l'a produite.
+
+Une chaîne toujours verte ne prouve rien, alors j'ai ouvert une pull request avec un stockage mal protégé. Trivy a trouvé 4 problèmes, 2 critiques et 2 élevés, et la chaîne s'est arrêtée avant le déploiement. Il n'a rien dit de l'accès public aux fichiers, que j'avais pourtant activé exprès : mon filtre ne garde que les niveaux élevé et critique. Un scan vert veut dire « aucun problème de ce niveau trouvé », pas « bien configuré ».
+
+J'ai aussi accepté un risque par écrit dans le code : le Key Vault est joignable depuis Internet, faute de réseau privé. L'accès reste contrôlé par identité et par rôle.
+
 ### À faire
 
-- Vérifier qu'une recréation complète marche encore : au premier `apply`, l'image de démonstration écoute sur le port 80 alors que Terraform attend maintenant le port 8000.
-- Automatiser les tests, le scan et le déploiement avec GitHub Actions.
+- Vérifier qu'une recréation complète marche encore. Terraform démarre maintenant sur l'image de démonstration et le port 80, et c'est la chaîne qui doit passer au port 8000. Ce chemin n'a pas encore été testé.
+- Après une recréation, mettre à jour `AZURE_CLIENT_ID` dans GitHub : l'identité change.
+- Lire les journaux en KQL et créer une alerte sur les erreurs 5xx.
