@@ -4,10 +4,10 @@ Lancer :   API_KEY=ma-cle python 08_api_flask.py
 Tester :   python 08_api_flask.py --test
 Chaque requête (sauf GET /sante) doit porter la clé dans l'en-tête X-API-Key.
 """
-import hashlib, hmac, json, logging, os, sys
+import hashlib, hmac, json, logging, os, sys, time
 import numpy as np
 import onnxruntime as ort
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from simulateur import normaliser, generer, LONGUEUR
 
 app = Flask(__name__)
@@ -20,20 +20,46 @@ _options.intra_op_num_threads = 1      # le conteneur n'a qu'un quart de process
 session = ort.InferenceSession(MODELE, _options, providers=["CPUExecutionProvider"])
 SEUIL = json.load(open("sorties/seuil.json"))["seuil"]
 
-# Journal des requêtes (exercice 3) : heure, décision, probabilité. Jamais le signal complet,
-# seulement une empreinte (hash) qui permet de retrouver un signal sans le stocker.
+# Journal des requêtes (exercice 3) : une ligne JSON par requête, avec la route, le code de réponse,
+# la durée et la décision. Jamais le signal complet, seulement une empreinte (hash) qui permet de
+# retrouver un signal sans le stocker. En JSON, KQL lit chaque champ avec parse_json().
 # Il part sur la sortie standard : c'est là que la plateforme (Docker, Azure) récupère les journaux.
 journal = logging.getLogger("diagnostics")
 journal.setLevel(logging.INFO)
-_sortie = logging.StreamHandler(sys.stdout)
-_sortie.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z"))
-journal.addHandler(_sortie)
+journal.addHandler(logging.StreamHandler(sys.stdout))
 journal.propagate = False
 
 
 def empreinte(signal):
     """16 premiers caractères du SHA-256 du signal : identifie le signal sans le révéler."""
     return hashlib.sha256(json.dumps(signal).encode()).hexdigest()[:16]
+
+
+def refuser(motif, message, code):
+    """Réponse d'erreur, avec un motif court pour le journal."""
+    g.details = {"rejet": motif}
+    return jsonify(erreur=message), code
+
+
+@app.before_request
+def demarrer_chrono():
+    g.debut = time.perf_counter()
+
+
+@app.after_request
+def journaliser(reponse):
+    """Une ligne par requête, y compris pour les erreurs 500. /sante n'apparaît que si elle échoue."""
+    if request.endpoint == "sante" and reponse.status_code == 200:
+        return reponse
+    journal.info(json.dumps({
+        "heure": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "methode": request.method,
+        "route": request.path[:100],      # choisi par le client : on limite la longueur
+        "code": reponse.status_code,
+        "duree_ms": round((time.perf_counter() - g.debut) * 1000, 1),
+        **g.get("details", {}),
+    }, ensure_ascii=False))
+    return reponse
 
 
 @app.before_request
@@ -47,41 +73,45 @@ def verifier_cle():
     # on ne peut pas la deviner caractère par caractère en chronométrant les réponses.
     # Si API_KEY n'est pas configurée, on refuse tout plutôt que d'ouvrir l'API.
     if not attendue or not hmac.compare_digest(recue.encode(), attendue.encode()):
-        journal.info("rejet=cle")
-        return jsonify(erreur="clé d'API absente ou invalide"), 401
+        return refuser("cle", "clé d'API absente ou invalide", 401)
     return None
 
 
 @app.post("/diagnostic")
 def diagnostic():
-    donnees = request.get_json(silent=True) or {}
-    signal = donnees.get("signal")
+    donnees = request.get_json(silent=True)
+    signal = donnees.get("signal") if isinstance(donnees, dict) else None
     # Ne JAMAIS faire confiance à l'entrée (réflexe cybersécurité) : on valide tout.
     if not isinstance(signal, list) or len(signal) != LONGUEUR:
-        journal.info("rejet=format")
-        return jsonify(erreur=f"'signal' doit être une liste de {LONGUEUR} nombres"), 400
+        return refuser("format", f"'signal' doit être une liste de {LONGUEUR} nombres", 400)
+    if any(type(v) not in (int, float) for v in signal):
+        return refuser("non_numerique", "valeurs non numériques", 400)
     try:
         x = np.asarray(signal, dtype=np.float64)[None, :]
-    except (TypeError, ValueError):
-        journal.info("rejet=non_numerique")
-        return jsonify(erreur="valeurs non numériques"), 400
+    except OverflowError:                 # entier trop grand pour un nombre à virgule
+        return refuser("hors_plage", "valeurs hors plage", 400)
     if not np.isfinite(x).all() or np.abs(x).max() > 1e4:
-        journal.info("rejet=hors_plage")
-        return jsonify(erreur="valeurs hors plage"), 400
-    xn = normaliser(x).reshape(1, 1, LONGUEUR)
+        return refuser("hors_plage", "valeurs hors plage", 400)
+    # Sans écho d'entrée (capteur débranché), la calibration divise par zéro : le modèle
+    # répondrait quand même, avec une décision qui ne veut rien dire. On refuse donc le signal.
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        xn = normaliser(x).reshape(1, 1, LONGUEUR)
+    if not np.isfinite(xn).all():
+        return refuser("sans_echo", "aucun écho d'entrée : vérifier le capteur", 400)
     logit = float(session.run(None, {"signal": xn})[0][0])
     proba = 1.0 / (1.0 + np.exp(-logit))
     decision = "DEFAUT" if proba >= SEUIL else "saine"
-    journal.info(f"decision={decision} proba={proba:.4f} seuil={SEUIL} signal={empreinte(signal)}")
+    g.details = {"decision": decision, "proba": round(float(proba), 4), "seuil": SEUIL,
+                 "signal": empreinte(signal)}
     return jsonify(probabilite_defaut=round(float(proba), 4),
                    decision=decision, seuil=SEUIL)
 
 
 @app.errorhandler(413)
 def requete_trop_grosse(_):
-    journal.info("rejet=trop_volumineux")
     """Par défaut, Flask répond une page HTML : on garde une réponse JSON, comme le reste de l'API."""
-    return jsonify(erreur=f"requête trop volumineuse (maximum {app.config['MAX_CONTENT_LENGTH'] // 1024} Ko)"), 413
+    maximum = app.config["MAX_CONTENT_LENGTH"] // 1024
+    return refuser("trop_volumineux", f"requête trop volumineuse (maximum {maximum} Ko)", 413)
 
 
 @app.get("/sante")
