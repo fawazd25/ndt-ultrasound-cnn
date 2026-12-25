@@ -4,6 +4,7 @@ Lancer depuis la racine du projet :   pytest -v
 """
 import importlib.util
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -89,3 +90,44 @@ def test_sante_sans_cle(client_sans_cle):
 
     assert reponse.status_code == 200
     assert reponse.get_json()["modele"] == "sorties/cnn_int8.onnx"
+
+
+@pytest.mark.parametrize("corps", [[1], "texte", 3, None, {"signal": "abc"}, {"signal": ["1"] * 512},
+                                   {"signal": [True] * 512}, {"signal": [10 ** 400] + [0.0] * 511}])
+def test_entrees_invalides(client, corps):
+    """Une entrée inattendue donne une erreur 400 propre, jamais une erreur 500."""
+    assert client.post("/diagnostic", json=corps).status_code == 400
+
+
+@pytest.mark.parametrize("signal", [[0.0] * 512, [0.0] * 100 + [1.0] * 412])
+def test_capteur_debranche(client, signal):
+    """Sans écho d'entrée, on refuse au lieu de renvoyer une décision sans aucun sens."""
+    reponse = client.post("/diagnostic", json={"signal": signal})
+
+    assert reponse.status_code == 400
+    assert "decision" not in reponse.get_json()
+
+
+def test_journal(client):
+    """Une ligne JSON par requête, avec le code et la durée, mais jamais le signal ni la clé."""
+    from simulateur import generer
+    lignes = []
+
+    class Memoire(logging.Handler):
+        def emit(self, enregistrement):
+            lignes.append(enregistrement.getMessage())
+
+    memoire = Memoire()
+    logging.getLogger("diagnostics").addHandler(memoire)
+    try:
+        X, _ = generer(1, seed=7)
+        client.post("/diagnostic", json={"signal": X[0].tolist()})
+        client.get("/sante")
+    finally:
+        logging.getLogger("diagnostics").removeHandler(memoire)
+
+    assert len(lignes) == 1                      # /sante n'encombre pas le journal
+    ligne = json.loads(lignes[0])
+    assert ligne["route"] == "/diagnostic" and ligne["code"] == 200
+    assert ligne["duree_ms"] >= 0 and len(ligne["signal"]) == 16
+    assert CLE not in lignes[0] and str(X[0][0]) not in lignes[0]
