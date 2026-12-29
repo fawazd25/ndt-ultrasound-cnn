@@ -1,0 +1,20 @@
+[
+  {
+    "date": "2026-12-29T16:06:15+01:00",
+    "requetes": 200,
+    "mediane_ms": 170.2,
+    "p95_ms": 191.3,
+    "min_ms": 154.7,
+    "max_ms": 272.5,
+    "mediane_nouvelle_connexion_ms": 547.6
+  },
+  {
+    "date": "2026-12-29T16:07:12+01:00",
+    "requetes": 200,
+    "mediane_ms": 180.6,
+    "p95_ms": 201.8,
+    "min_ms": 167.1,
+    "max_ms": 248.8,
+    "mediane_nouvelle_connexion_ms": 520.0
+  }
+]
