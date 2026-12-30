@@ -2,7 +2,7 @@
 
 # Détection de défauts sur signaux ultrasonores avec un CNN 1D
 
-Projet de ML engineering de bout en bout : simuler des signaux d'inspection ultrasonore (A-scan), entraîner un réseau de neurones convolutif 1D qui détecte les défauts, l'évaluer honnêtement, tester sa robustesse jusqu'aux attaques adverses, puis le compresser et le déployer (ONNX, quantification INT8, C++ sans bibliothèque, API Flask).
+Projet de ML engineering de bout en bout : simuler des signaux d'inspection ultrasonore (A-scan), entraîner un réseau de neurones convolutif 1D qui détecte les défauts, l'évaluer honnêtement, tester sa robustesse jusqu'aux attaques adverses, puis le compresser et le déployer (ONNX, quantification INT8, C++ sans bibliothèque, API Flask sur Azure avec Terraform et GitHub Actions).
 
 **Les données sont simulées.** Le projet sert à apprendre et à montrer une méthode, pas à prétendre une expertise en contrôle non destructif. La section « Limites » détaille ce qu'il ne prouve pas.
 
@@ -16,6 +16,7 @@ Projet de ML engineering de bout en bout : simuler des signaux d'inspection ultr
 | Méthode classique (porte fixe) | 0,65 d'exactitude |
 | Modèle quantifié INT8 | 56 Ko au lieu de 162, 2 fois plus rapide, aucun défaut raté en plus |
 | Inférence en C++ pur | identique à PyTorch à 2 × 10⁻⁶ près |
+| [Déploiement sur Azure](#déploiement-sur-azure) | automatique et sans mot de passe, environ 12 min pour tout recréer à partir du code |
 | Attaque via l'API seule | copie du modèle à 85 % en 30 secondes, 17 % des défauts masqués |
 
 ## Le problème
@@ -106,7 +107,7 @@ L'augmentation rend le modèle presque insensible à une erreur d'étalonnage de
 
 ![Robustesse au bruit et à l'attaque adverse](sorties/robustesse.png)
 
-## Optimisation et déploiement
+## Optimisation
 
 | | Exactitude | Rappel au seuil 0,15 | Latence par signal | Taille |
 |---|---|---|---|---|
@@ -115,16 +116,112 @@ L'augmentation rend le modèle presque insensible à une erreur d'étalonnage de
 | C++ sans bibliothèque, `-O2` | identique à PyTorch | | 1,9 ms | |
 
 - L'export ONNX donne les mêmes sorties que PyTorch à 6 × 10⁻⁶ près.
-- La quantification INT8 ne coûte presque rien, y compris sur le rappel, qui est la métrique de sécurité ici.
+- Au seuil de 0,15, la version INT8 rate 27 défauts au lieu de 30, mais ses fausses alarmes passent de 38,2 % à 41,3 %. C'est elle que l'API utilise.
 - L'élagage sans réentraînement dégrade vite le modèle (0,82 avec 50 % des poids à zéro), mais 3 epochs de réentraînement suffisent à retrouver 0,89 même avec 70 % des poids supprimés.
 - Traiter les signaux par lots divise par trois le temps par signal.
 - Le C++ naïf, écrit pour comprendre chaque couche, est environ 40 fois plus lent qu'ONNX Runtime. Un bug d'indexation volontaire y fait déclarer saines toutes les pièces, sans aucune erreur : seule la comparaison à PyTorch le révèle.
 
 ## Sécurité de l'API
 
-L'API (`08_api_flask.py`) valide chaque entrée (512 nombres finis et bornés), limite la taille des requêtes à 64 Ko, journalise chaque décision sans conserver le signal (seulement une empreinte SHA-256) et expose une route `GET /sante` qui vérifie que le modèle calcule encore. Deux tests `pytest` couvrent un cas valide et un cas invalide.
+L'API (`08_api_flask.py`) exige une clé dans l'en-tête `X-API-Key`, valide chaque entrée (512 nombres finis et bornés, avec un écho d'entrée), limite la taille des requêtes à 64 Ko, journalise chaque décision sans conserver le signal (seulement une empreinte SHA-256) et expose une route `GET /sante` qui vérifie que le modèle calcule encore. Vingt tests `pytest` couvrent la clé, les entrées invalides et les journaux.
 
-`09_extraction.py` montre ce que l'API laisse fuir. Un attaquant qui n'a que l'accès à l'API, avec 6 000 signaux sans étiquettes, entraîne en 30 secondes une copie à 85 % d'exactitude (78,6 % s'il ne reçoit que la décision). En attaquant cette copie, il fait passer 17 % des défauts détectés pour des pièces saines, contre 2 % avec un bruit au hasard. Les défenses : ne renvoyer que la décision aux clients qui n'ont pas besoin de la probabilité, ne pas exposer le seuil, authentifier et limiter les requêtes par client, surveiller le journal.
+`09_extraction.py` montre ce que l'API laisse fuir. Un attaquant qui n'a que l'accès à l'API, avec 6 000 signaux sans étiquettes, entraîne en 30 secondes une copie à 85 % d'exactitude (78,6 % s'il ne reçoit que la décision). En attaquant cette copie, il fait passer 17 % des défauts détectés pour des pièces saines, contre 2 % avec un bruit au hasard. Les défenses : ne renvoyer que la décision aux clients qui n'ont pas besoin de la probabilité, ne pas exposer le seuil, authentifier et limiter les requêtes par client, surveiller le journal. J'ai ajouté la clé d'API depuis, mais pas la limite de requêtes. Un client qui a la clé peut donc encore mener cette attaque.
+
+## Déploiement sur Azure
+
+L'API tourne sur Azure Container Apps. Terraform décrit toute l'infrastructure (`infra/`), et GitHub Actions teste, scanne et déploie chaque nouvelle version, sans mot de passe Azure enregistré dans GitHub.
+
+```mermaid
+flowchart LR
+    moi([Moi]) -->|terraform apply| infra[Infrastructure<br/>21 ressources]
+    moi -->|fusion dans main| actions[GitHub Actions<br/>tests et scans Trivy]
+    actions -->|image, connexion OIDC| acr[Container Registry]
+    actions -->|nouvelle version| app[Container Apps<br/>API Flask et ONNX]
+    acr -->|identité managée| app
+    kv[Key Vault<br/>clé d'API] -->|identité managée| app
+    client([Client]) -->|HTTPS et clé d'API| app
+    app -->|journaux JSON| logs[Log Analytics]
+    app -->|erreurs 5xx| alerte[Alerte Azure Monitor<br/>par courriel]
+```
+
+| Pièce | Rôle |
+|---|---|
+| Container Apps | fait tourner l'API sur 0 ou 1 instance selon le trafic |
+| Container Registry | garde les images, étiquetées par l'empreinte du commit |
+| Key Vault | garde la clé d'API, générée par Terraform |
+| Identités managées | une pour l'application, une pour GitHub |
+| Log Analytics | reçoit une ligne JSON par requête, à interroger en KQL |
+| Azure Monitor | envoie un courriel dès la première erreur 5xx |
+| Stockage Azure | garde l'état Terraform, hors du dépôt Git |
+
+### Choix de sécurité
+
+GitHub n'a aucun mot de passe Azure. Il se connecte par OIDC : Azure accepte un jeton temporaire, à condition qu'il vienne de la branche `main` de ce dépôt.
+
+Chaque identité a le minimum de droits. L'application lit le coffre et télécharge des images. GitHub peut modifier l'application, le registre et l'état Terraform, mais pas attribuer de rôles. Je lance donc `terraform apply` moi-même, et la chaîne ne lance que `terraform plan`.
+
+Le reste tient en quelques règles :
+
+- Sans clé d'API configurée, l'API refuse tous les diagnostics. Seul le contrôle de santé (`GET /sante`) reste ouvert.
+- Trivy scanne le code Terraform et l'image. Une faille élevée ou critique arrête la chaîne avant le déploiement (pour l'image, seulement si un correctif existe).
+- Les actions GitHub sont fixées par l'empreinte de leur commit, parce qu'une étiquette de version peut être déplacée vers du code malveillant.
+- Le conteneur tourne sans root, avec un code en lecture seule et uniquement les fichiers dont l'API a besoin.
+- Les requêtes HTTP sont redirigées vers HTTPS.
+
+Pour tester le blocage, j'ai ouvert une pull request avec un stockage mal protégé. Trivy y a trouvé 4 problèmes, et la chaîne s'est arrêtée avant le déploiement :
+
+![La chaîne arrêtée par Trivy](mesures/captures/chaine_bloquee.png)
+
+Les journaux gardent le motif de chaque refus, sans le signal reçu :
+
+![Requête KQL sur les journaux de l'API](mesures/captures/journaux_kql.png)
+
+### Mesures
+
+| | |
+|---|---|
+| Latence médiane vue du client (Bénin vers Espagne) | 170 et 181 ms sur deux passages |
+| Temps médian dans le serveur | 2,3 ms |
+| Démarrage à froid (médiane de 5 essais) | 21,1 s, dont environ 16 s de préparation par Azure |
+| Déploiement automatique d'une version | environ 3 min |
+| Recréation complète à partir du code | environ 12 min, sans compter un secret GitHub à mettre à jour à la main |
+| Alerte après une vraie erreur 500 | 3 min 48 s |
+
+Le détail et le coût sont dans [`mesures/RESULTATS.md`](mesures/RESULTATS.md).
+
+### Ce qui manque pour une vraie production
+
+- Il n'y a pas de réseau privé. Le Key Vault et le registre sont joignables depuis Internet, et seuls les identités et les rôles les protègent.
+- Il n'y a ni pare-feu applicatif ni limite de débit.
+- Tout repose sur une seule région et une seule instance. Si l'une des deux tombe, le service est interrompu.
+- Tous les clients partagent la même clé d'API. Il faudrait une identité par client.
+- L'état Terraform contient la clé d'API en clair. L'accès au stockage est limité, mais la chaîne doit pouvoir le lire.
+- L'API n'a reçu que du trafic de test, et je n'ai pas fait de test de charge.
+
+### Tout recréer
+
+Il faut Terraform 1.17, Azure CLI, le rôle de propriétaire sur l'abonnement (pour attribuer les rôles) et un stockage Azure pour l'état. Pour un autre compte, changer le stockage dans `infra/versions.tf` et `infra/github.tf`, le préfixe dans `infra/variables.tf`, le dépôt autorisé dans `infra/github.tf`, et les noms des ressources dans `.github/workflows/deploy.yml`.
+
+```bash
+az login
+export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+echo 'courriel_alerte = "adresse@exemple.com"' > infra/terraform.tfvars
+terraform -chdir=infra init
+terraform -chdir=infra apply
+terraform -chdir=infra output github_client_id
+```
+
+Git ignore le fichier `terraform.tfvars`. Dans les secrets GitHub Actions, mettre cette dernière valeur dans `AZURE_CLIENT_ID` (elle change à chaque recréation), et définir `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` et `COURRIEL_ALERTE`. Un push sur `main` déploie ensuite l'API. Pour tester :
+
+```bash
+URL=$(terraform -chdir=infra output -raw url)
+curl -i $URL/sante
+curl -i -X POST $URL/diagnostic
+```
+
+La première commande doit renvoyer 200, et la deuxième 401, puisqu'il manque la clé.
+
+`terraform -chdir=infra destroy` supprime tout sauf le stockage de l'état, en 24 minutes environ.
 
 ## Limites
 
@@ -137,7 +234,7 @@ En dépit des motivations qui ont donné naissance à ce projet :
 - **Des choix faits sur un seul entraînement.** Chaque configuration n'a été entraînée qu'une fois ; plusieurs écarts entre configurations sont plus petits que l'incertitude de mesure (±1,4 point).
 - **Une augmentation réglée sur les perturbations testées.** Le gain et le bruit de l'augmentation couvrent ce que `05_robustesse.py` mesure ensuite ; sur le terrain, il faudrait les choisir d'après les conditions réelles.
 - **Une robustesse adverse mesurée avec une seule attaque.** FGSM est une attaque simple ; une attaque plus forte comme PGD donnerait sans doute de moins bons résultats.
-- **Un déploiement démonstratif.** L'API n'a ni authentification ni limite de débit ; les latences ont été mesurées sur un MacBook Pro M5, pas sur un appareil embarqué.
+- **Un déploiement démonstratif.** L'API n'a pas de limite de débit et n'a reçu que du trafic de test. Les latences du modèle seul ont été mesurées sur un MacBook Pro M5, pas sur un appareil embarqué.
 - **Je ne suis pas devenu spécialiste de ce domaine (contrôle non destructif).** J'ai appris une méthode : formuler le problème, battre une référence simple, entraîner, évaluer honnêtement, tester la robustesse, optimiser, déployer et penser à la sécurité.
 
 ## Structure du dépôt
@@ -148,7 +245,11 @@ modele.py                le CNN 1D
 00_ à 09_*.py            les étapes du projet, à lancer dans l'ordre
 cpp/                     inférence en C++ sans bibliothèque
 tests/test_api.py        tests de l'API
-sorties/                 figures, seuil de décision (les modèles .pt et .onnx sont régénérés par les scripts)
+sorties/                 figures, seuil de décision (les modèles sont régénérés par les scripts, sauf cnn_int8.onnx, celui de l'API)
+Dockerfile               image de l'API
+infra/                   infrastructure Azure en Terraform
+.github/workflows/       tests, scans et déploiement automatiques
+mesures/                 latence, démarrage à froid, recréation et coût
 journal.md               journal d'apprentissage
 reponses_exercices.md    réponses détaillées aux exercices de chaque étape
 ```

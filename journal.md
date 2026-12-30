@@ -631,8 +631,42 @@ L'alerte dit qu'il y a un problème, les journaux disent lequel, et la chaîne l
 - Aucun secret, fichier d'état ou `.tfvars` dans les 32 commits du dépôt.
 - Registre sans compte administrateur, application en lecture seule sur le coffre, conteneur sans root, requêtes limitées à 64 Ko.
 
+## Mardi 29 décembre 2026 (déploiement sur Azure, jour 6)
+
+### Où passe le temps d'une requête
+
+J'ai mesuré la latence depuis Cotonou, avec l'API en Espagne. La requête médiane prend 170 à 181 ms vue du client, et 2,3 ms dans le serveur. Presque tout est du réseau, donc accélérer le modèle ne changerait rien pour l'utilisateur.
+
+Le démarrage à froid prend 21,1 s en médiane sur cinq essais. Je pensais que Python et `onnxruntime` étaient lents à charger sur un quart de processeur, et je me trompais : d'après les journaux système, Azure passe environ 16 s à préparer le conteneur, et mon code prend 2 à 3 s. Alléger l'image ferait gagner 3 s au mieux.
+
+Tous les chiffres sont dans `mesures/RESULTATS.md`.
+
+### Tout détruire pour vérifier que le code suffit
+
+J'ai détruit les 21 ressources, puis je les ai recréées avec un seul `terraform apply`, en 8 min 15 s et sans erreur. La destruction a pris environ 24 min, dont 22 min 26 s pour l'environnement Container Apps. La commande `time` affichait 1 h 28, parce qu'elle compte aussi l'attente avant mon `yes`.
+
+## Mercredi 30 décembre 2026 (déploiement sur Azure, jour 6, suite)
+
+### La recréation a révélé un bogue dans la chaîne
+
+Après l'`apply`, la chaîne doit remettre l'API en place. Elle a échoué :
+
+```
+ERROR: (ContainerAppOperationInProgress) Cannot modify a container app 'ca-ndtfawaz'
+because there is an active provisioning operation in progress.
+```
+
+Terraform démarre avec une image de démonstration, qui écoute sur le port 80. La chaîne passe donc le port à 8000, puis déploie mon image. Azure acceptait le changement de port avant de l'avoir terminé, et refusait la modification suivante, arrivée trop tôt.
+
+La chaîne attend maintenant que l'application soit à l'état `Succeeded`, pendant 5 minutes au maximum. Pour tester la correction, j'ai remis le port à 80 avant de fusionner, sinon l'étape aurait été sautée. L'API a ensuite répondu 200, 401 sans clé, et la même probabilité de 0,1369 qu'avant la destruction. La chaîne corrigée a pris 3 min 28 s, donc une recréation complète demande environ 12 min.
+
+Cette étape ne sert qu'après une recréation complète. Tous mes déploiements précédents étaient verts, mais aucun n'y était passé.
+
+### Ce que Terraform ne recrée pas tout seul
+
+L'identité de GitHub est recréée avec un nouvel identifiant, que je dois recopier à la main dans le secret `AZURE_CLIENT_ID`. L'adresse de l'API et la clé changent aussi.
+
 ### À faire
 
-- Mesurer la latence, le démarrage à froid et une recréation complète.
-- Vérifier pendant cette recréation que la chaîne passe bien du port 80 au port 8000. Ce chemin n'a pas encore été testé.
-- Après la recréation, mettre à jour `AZURE_CLIENT_ID` dans GitHub : l'identité change.
+- Filmer la démonstration.
+- Relever le coût final.
