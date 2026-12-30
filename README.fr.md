@@ -116,7 +116,7 @@ L'augmentation rend le modèle presque insensible à une erreur d'étalonnage de
 | C++ sans bibliothèque, `-O2` | identique à PyTorch | | 1,9 ms | |
 
 - L'export ONNX donne les mêmes sorties que PyTorch à 6 × 10⁻⁶ près.
-- La quantification INT8 ne coûte presque rien, y compris sur le rappel, qui est la métrique de sécurité ici.
+- Au seuil de 0,15, la version INT8 rate 27 défauts au lieu de 30, mais ses fausses alarmes passent de 38,2 % à 41,3 %. C'est elle que l'API utilise.
 - L'élagage sans réentraînement dégrade vite le modèle (0,82 avec 50 % des poids à zéro), mais 3 epochs de réentraînement suffisent à retrouver 0,89 même avec 70 % des poids supprimés.
 - Traiter les signaux par lots divise par trois le temps par signal.
 - Le C++ naïf, écrit pour comprendre chaque couche, est environ 40 fois plus lent qu'ONNX Runtime. Un bug d'indexation volontaire y fait déclarer saines toutes les pièces, sans aucune erreur : seule la comparaison à PyTorch le révèle.
@@ -205,19 +205,21 @@ Il faut Terraform 1.17, Azure CLI, le rôle de propriétaire sur l'abonnement (p
 ```bash
 az login
 export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-echo 'courriel_alerte = "adresse@exemple.com"' > infra/terraform.tfvars   # ignoré par Git
+echo 'courriel_alerte = "adresse@exemple.com"' > infra/terraform.tfvars
 terraform -chdir=infra init
 terraform -chdir=infra apply
 terraform -chdir=infra output github_client_id
 ```
 
-Dans les secrets GitHub Actions, mettre cette dernière valeur dans `AZURE_CLIENT_ID` (elle change à chaque recréation), et définir `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` et `COURRIEL_ALERTE`. Un push sur `main` déploie ensuite l'API. Pour tester :
+Git ignore le fichier `terraform.tfvars`. Dans les secrets GitHub Actions, mettre cette dernière valeur dans `AZURE_CLIENT_ID` (elle change à chaque recréation), et définir `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` et `COURRIEL_ALERTE`. Un push sur `main` déploie ensuite l'API. Pour tester :
 
 ```bash
 URL=$(terraform -chdir=infra output -raw url)
-curl $URL/sante                     # 200
-curl -i -X POST $URL/diagnostic     # 401, il manque la clé
+curl -i $URL/sante
+curl -i -X POST $URL/diagnostic
 ```
+
+La première commande doit renvoyer 200, et la deuxième 401, puisqu'il manque la clé.
 
 `terraform -chdir=infra destroy` supprime tout sauf le stockage de l'état, en 24 minutes environ.
 

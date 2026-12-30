@@ -116,7 +116,7 @@ Augmentation makes the model almost insensitive to a 30% calibration error, at n
 | C++ without any library, `-O2` | identical to PyTorch | | 1.9 ms | |
 
 - The ONNX export gives the same outputs as PyTorch within 6 × 10⁻⁶.
-- INT8 quantization costs almost nothing, including on recall, which is the safety metric here.
+- At the 0.15 threshold, the INT8 version misses 27 defects instead of 30, but its false alarms rise from 38.2% to 41.3%. This is the version the API uses.
 - Pruning without retraining quickly degrades the model (0.82 with 50% of weights set to zero), but 3 epochs of retraining are enough to get back to 0.89 even with 70% of weights removed.
 - Processing signals in batches divides the time per signal by three.
 - The naive C++, written to understand each layer, is about 40 times slower than ONNX Runtime. A deliberate indexing bug makes it declare every part sound, without any error: only the comparison with PyTorch reveals it.
@@ -205,19 +205,21 @@ You need Terraform 1.17, Azure CLI, the Owner role on the subscription (to assig
 ```bash
 az login
 export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-echo 'courriel_alerte = "address@example.com"' > infra/terraform.tfvars   # ignored by Git
+echo 'courriel_alerte = "address@example.com"' > infra/terraform.tfvars
 terraform -chdir=infra init
 terraform -chdir=infra apply
 terraform -chdir=infra output github_client_id
 ```
 
-In the GitHub Actions secrets, put this last value in `AZURE_CLIENT_ID` (it changes at each rebuild), and set `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` and `COURRIEL_ALERTE`. A push to `main` then deploys the API. To test it:
+Git ignores the `terraform.tfvars` file. In the GitHub Actions secrets, put this last value in `AZURE_CLIENT_ID` (it changes at each rebuild), and set `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` and `COURRIEL_ALERTE`. A push to `main` then deploys the API. To test it:
 
 ```bash
 URL=$(terraform -chdir=infra output -raw url)
-curl $URL/sante                     # 200
-curl -i -X POST $URL/diagnostic     # 401, the key is missing
+curl -i $URL/sante
+curl -i -X POST $URL/diagnostic
 ```
+
+The first command should return 200, and the second 401, since the key is missing.
 
 `terraform -chdir=infra destroy` deletes everything except the state storage, in about 24 minutes.
 
