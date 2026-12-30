@@ -585,8 +585,54 @@ Une chaîne toujours verte ne prouve rien, alors j'ai ouvert une pull request av
 
 J'ai aussi accepté un risque par écrit dans le code : le Key Vault est joignable depuis Internet, faute de réseau privé. L'accès reste contrôlé par identité et par rôle.
 
+## Vendredi 25 décembre 2026 (déploiement sur Azure, jour 5)
+
+### Des journaux qu'on peut interroger
+
+Mes anciennes lignes de journal étaient du texte libre. L'API écrit maintenant une ligne JSON par requête, avec la route, le code de réponse, la durée, et la décision ou le motif du refus. Le signal n'y est jamais, seulement son empreinte. En KQL, `parse_json` transforme chaque champ en colonne :
+
+```
+ContainerAppConsoleLogs_CL
+| where TimeGenerated > ago(1h) and Log_s startswith "{"
+| extend j = parse_json(Log_s)
+| summarize requetes = count() by code = toint(j.code), rejet = tostring(j.rejet)
+```
+
+La première prédiction mesurée ainsi a pris 1,6 ms dans le serveur.
+
+### Deux bogues que les tests ne cherchaient pas
+
+La relecture de l'API a révélé deux entrées mal gérées, déjà en production :
+
+| Entrée | Avant | Après |
+|---|---|---|
+| `[1]`, du JSON valide mais pas un objet | erreur 500 | 400, `format` |
+| Signal nul, comme un capteur débranché | « DEFAUT », probabilité 0,86 | 400, `sans_echo` |
+
+Le deuxième est le plus grave. La calibration divise le signal par l'amplitude de son écho d'entrée. Sans écho, elle divise par zéro, et le modèle reçoit des valeurs qui ne sont plus des nombres. Il répond quand même, avec assurance. Un modèle ne sait pas dire « cette entrée n'a aucun sens » : c'est au code autour de lui de le faire.
+
+Mes tests vérifiaient une liste trop courte, mais aucun n'essayait une entrée d'une autre forme. J'en ai ajouté onze.
+
+### Tester l'alerte sur une vraie panne
+
+J'ai créé une alerte qui se déclenche dès la première erreur 5xx sur 5 minutes. Le guide proposait d'ajouter une fausse route qui renvoie une erreur. J'avais déjà un vrai bogue en ligne, alors je m'en suis servi avant de le corriger.
+
+- 19 h 27 min 54 s : cinq requêtes `[1]`, cinq erreurs 500.
+- 19 h 31 min 42 s : Azure déclenche l'alerte, 3 min 48 s plus tard.
+- 19 h 34 min 35 s : je fusionne la correction.
+- 19 h 38 : la même requête renvoie 400.
+- 19 h 38 min 42 s : Azure ferme l'alerte de lui-même et me l'écrit par courriel.
+
+L'alerte dit qu'il y a un problème, les journaux disent lequel, et la chaîne livre la correction.
+
+### Vérifier le durcissement au lieu de le supposer
+
+- HTTP redirige vers HTTPS (301), testé en ligne.
+- Aucun secret, fichier d'état ou `.tfvars` dans les 32 commits du dépôt.
+- Registre sans compte administrateur, application en lecture seule sur le coffre, conteneur sans root, requêtes limitées à 64 Ko.
+
 ### À faire
 
-- Vérifier qu'une recréation complète marche encore. Terraform démarre maintenant sur l'image de démonstration et le port 80, et c'est la chaîne qui doit passer au port 8000. Ce chemin n'a pas encore été testé.
-- Après une recréation, mettre à jour `AZURE_CLIENT_ID` dans GitHub : l'identité change.
-- Lire les journaux en KQL et créer une alerte sur les erreurs 5xx.
+- Mesurer la latence, le démarrage à froid et une recréation complète.
+- Vérifier pendant cette recréation que la chaîne passe bien du port 80 au port 8000. Ce chemin n'a pas encore été testé.
+- Après la recréation, mettre à jour `AZURE_CLIENT_ID` dans GitHub : l'identité change.
