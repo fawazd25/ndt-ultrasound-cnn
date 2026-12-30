@@ -141,7 +141,7 @@ flowchart LR
     kv[Key Vault<br/>clé d'API] -->|identité managée| app
     client([Client]) -->|HTTPS et clé d'API| app
     app -->|journaux JSON| logs[Log Analytics]
-    app -->|erreurs 5xx| alerte[Alerte Azure Monitor] -->|courriel| moi
+    app -->|erreurs 5xx| alerte[Alerte Azure Monitor<br/>par courriel]
 ```
 
 | Pièce | Rôle |

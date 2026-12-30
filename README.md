@@ -141,7 +141,7 @@ flowchart LR
     kv[Key Vault<br/>API key] -->|managed identity| app
     client([Client]) -->|HTTPS and API key| app
     app -->|JSON logs| logs[Log Analytics]
-    app -->|5xx errors| alert[Azure Monitor alert] -->|email| me
+    app -->|5xx errors| alert[Azure Monitor<br/>email alert]
 ```
 
 | Component | Role |
