@@ -131,6 +131,10 @@ L'API (`08_api_flask.py`) exige une clé dans l'en-tête `X-API-Key`, valide cha
 
 L'API tourne sur Azure Container Apps. Terraform décrit toute l'infrastructure (`infra/`), et GitHub Actions teste, scanne et déploie chaque nouvelle version, sans mot de passe Azure enregistré dans GitHub.
 
+Démonstration en 51 secondes, de la fusion dans `main` à la réponse de l'API :
+
+https://github.com/user-attachments/assets/3bb80a82-8eaa-45d5-9282-e9ccd1d0a6fc
+
 ```mermaid
 flowchart LR
     moi([Moi]) -->|terraform apply| infra[Infrastructure<br/>21 ressources]
