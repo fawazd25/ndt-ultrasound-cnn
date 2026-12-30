@@ -135,6 +135,18 @@ jobs:
             id=$(az containerapp show -n "$APPLICATION" -g "$GROUPE" --query id -o tsv)
             az rest --method patch --url "https://management.azure.com${id}?api-version=2026-07-01" \
               --body '{"properties":{"configuration":{"ingress":{"targetPort":8000}}}}' --output none
+            # Azure répond avant d'avoir fini, et refuse toute autre modification entre-temps.
+            etat=""
+            for _ in $(seq 1 30); do
+              sleep 10
+              etat=$(az containerapp show -n "$APPLICATION" -g "$GROUPE" --query properties.provisioningState -o tsv)
+              echo "Application : $etat"
+              [ "$etat" = "Succeeded" ] && break
+            done
+            if [ "$etat" != "Succeeded" ]; then
+              echo "::error::Le changement de port n'a pas abouti."
+              exit 1
+            fi
           fi
 
       - name: Déployer la nouvelle version
