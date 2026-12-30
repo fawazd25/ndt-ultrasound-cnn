@@ -1,7 +1,7 @@
 # Mesures en production
 
-J'ai pris ces mesures le 29 décembre 2026, depuis Cotonou (Bénin), sur l'API déployée dans la région
-Azure Spain Central. L'application a 0,25 processeur, 0,5 Gio de mémoire, et tourne sur 0 ou 1
+J'ai pris ces mesures les 29 et 30 décembre 2026, depuis Cotonou (Bénin), sur l'API déployée dans la
+région Azure Spain Central. L'application a 0,25 processeur, 0,5 Gio de mémoire, et tourne sur 0 ou 1
 instance selon le trafic.
 
 ## Latence
@@ -49,6 +49,25 @@ plus légère ferait gagner 3 s au mieux.
 Garder une instance allumée (`min_replicas = 1`) supprimerait ce délai, mais il faudrait la payer en
 permanence. J'ai gardé zéro pour cette démonstration. Pour un service utilisé tous les jours, je
 passerais à une instance.
+
+## Recréation complète
+
+J'ai détruit les 21 ressources, puis j'ai tout recréé à partir du code.
+
+| Étape | Durée |
+|---|---|
+| `terraform apply` (21 ressources) | 8 min 15 s |
+| Chaîne GitHub Actions (tests, scans, déploiement, vérification) | 3 min 28 s |
+| **Total** | **11 min 43 s** |
+
+Après la recréation, l'API donne la même probabilité (0,1369) qu'avant pour le même signal.
+
+J'additionne ici deux durées qui ne se suivent pas. Au premier essai, la chaîne a échoué sur une étape
+qui ne sert qu'après une recréation. J'ai corrigé le bogue, remis l'application sur son port de départ
+et relancé : les 3 min 28 s viennent de ce deuxième essai. Il faut aussi mettre à jour à la main le
+secret `AZURE_CLIENT_ID`, qui change à chaque recréation, et ce temps n'est pas compté.
+
+La destruction prend environ 24 min, dont 22 min 26 s pour l'environnement Container Apps.
 
 ## Coût
 
